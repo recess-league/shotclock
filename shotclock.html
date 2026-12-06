@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Recess League · Shot Clock</title>
+<!--
+  RECESS LEAGUE SHOT CLOCK  (v1, Nov 2026)
+  One file, two modes:
+    shotclock.html                 -> OPERATOR CONSOLE (hotkeys, settings, log)
+    shotclock.html?view=display    -> DISPLAY (put full screen on a monitor / video wall)
+
+  Display URL options (combine with &):
+    clocks=3         show 3 clocks side by side (e.g. simulate the 3 boards behind one goal)
+    cols=2&rows=1    letterbox to a video-wall shape made of LED cabinets (cols x rows)
+    cabw=960&cabh=960  cabinet size in mm (default 960 x 960)
+    label=NORTH      small corner label (handy when testing several windows)
+
+  Sync: same computer = automatic (BroadcastChannel + window messaging).
+        Other computers / wall players = run "node relay.js" and open http://<ip>:8080
+-->
+<style>
+:root{
+  --navy:#0b1f3a;            /* brand navy: swap in the exact logo hex */
+  --green:#00b140;
+  --yellow:#ffd200;
+  --red:#e10600;
+  --expired-red:#ff1a1a;
+  --dark-red:#5a0000;
+  --bg:#f3f5f8; --panel:#ffffff; --line:#dde2ea; --muted:#5b6b82;
+  font-family: Tahoma, Verdana, "Segoe UI", sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{color:var(--navy);background:var(--bg)}
+
+/* ---------- clock face (shared by preview and display) ---------- */
+.face{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;background:#000}
+.face .num{font-weight:700;font-variant-numeric:tabular-nums;line-height:1;white-space:nowrap;transform:translateY(.04em)}
+.face.green{background:var(--green);color:var(--navy)}
+.face.yellow{background:var(--yellow);color:var(--navy)}
+.face.red{background:var(--red);color:#fff}
+.face.expired{background:#000;color:var(--expired-red)}
+.face.expired.darkred{background:var(--dark-red);color:#000}
+.face.expired.pulse .num{animation:blink .5s steps(2,start) infinite}
+.face.off{background:#000;color:#444}
+.face.waiting{background:#000;color:#555}
+@keyframes blink{to{visibility:hidden}}
+
+/* ---------- display mode ---------- */
+body.display{background:#000;overflow:hidden;cursor:none}
+body.display.show-cursor{cursor:default}
+.stage{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000}
+.wall{display:flex;gap:1.2%;width:100%;height:100%}
+.wall .face{flex:1}
+.corner-label{position:fixed;left:10px;top:8px;color:rgba(255,255,255,.55);font:700 13px Tahoma,sans-serif;letter-spacing:.08em;z-index:5;text-shadow:0 0 3px #000}
+.sig{position:fixed;right:10px;top:10px;width:10px;height:10px;border-radius:50%;background:#e10600;z-index:5;display:none}
+body.display.lost .sig{display:block}
+
+/* ---------- operator console ---------- */
+#console{display:none;min-height:100%;padding:18px 22px 28px}
+body.console #console{display:block}
+header{display:flex;align-items:center;gap:16px;margin-bottom:16px}
+.brand{font-weight:700;letter-spacing:.12em;font-size:15px}
+.brand small{display:block;font-weight:400;letter-spacing:.04em;color:var(--muted);font-size:12px}
+.spacer{flex:1}
+.pill{background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:7px 14px;font-size:13px;white-space:nowrap}
+.pill b{font-size:15px}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#aab3c0;margin-right:6px;vertical-align:1px}
+.dot.on{background:var(--green)}
+.grid{display:grid;grid-template-columns:minmax(300px,1.05fr) minmax(360px,1.25fr) minmax(250px,.8fr);gap:16px;align-items:start}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px}
+.card h3{margin:0 0 10px;font-size:12px;letter-spacing:.12em;color:var(--muted);text-transform:uppercase}
+.preview{aspect-ratio:1/1;border-radius:12px;overflow:hidden;border:1px solid #000}
+.status{display:flex;justify-content:space-between;margin-top:12px;font-size:14px}
+.status .run{font-weight:700;letter-spacing:.1em}
+.status .run.on{color:#008a32}
+.btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.btn{position:relative;font:inherit;color:var(--navy);text-align:left;background:#fff;border:1.5px solid var(--line);border-radius:14px;padding:14px 14px 12px;cursor:pointer;min-height:82px;transition:transform .06s,border-color .1s,background .1s}
+.btn:hover{border-color:#b9c3d2}
+.btn:active,.btn.hit{transform:scale(.97);background:#eef3fb;border-color:var(--navy)}
+.btn .t{display:block;font-weight:700;font-size:16px}
+.btn .s{display:block;font-size:12px;color:var(--muted);margin-top:4px}
+.btn kbd{position:absolute;right:10px;top:10px}
+.btn.big{grid-column:1/-1;min-height:96px}
+.btn.big .t{font-size:22px}
+.btn.primary{background:var(--navy);color:#fff;border-color:var(--navy)}
+.btn.primary .s{color:#c8d3e6}
+.btn.primary kbd{background:#24406a;color:#fff;border-color:#3a5a8a}
+.btn.small{min-height:54px;padding:10px 12px}
+.btn.small .t{font-size:14px}
+.btn:disabled{opacity:.4;cursor:not-allowed}
+.btn.hdr{min-height:0;padding:8px 12px}
+.btn.hdr kbd{position:static;margin-left:6px}
+.row4{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:10px}
+kbd{display:inline-block;min-width:24px;text-align:center;font:700 12px Tahoma,sans-serif;padding:3px 7px;border-radius:6px;background:#eef1f6;border:1px solid #cfd6e1;border-bottom-width:2px;color:var(--navy)}
+.set{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:9px 0;font-size:14px}
+.set select,.set input[type=number]{font:inherit;color:var(--navy);padding:5px 8px;border:1px solid var(--line);border-radius:8px;background:#fff}
+.set input[type=number]{width:64px}
+.log{list-style:none;margin:0;padding:0;font-size:13px;max-height:330px;overflow:auto}
+.log li{display:flex;gap:8px;padding:6px 0;border-bottom:1px solid #eef1f5}
+.log time{color:var(--muted);font-variant-numeric:tabular-nums;min-width:62px}
+.log .v{margin-left:auto;font-weight:700;font-variant-numeric:tabular-nums}
+.help{position:fixed;inset:0;background:rgba(11,31,58,.55);display:none;align-items:center;justify-content:center;z-index:50}
+.help.open{display:flex}
+.help .card{width:min(640px,92vw);max-height:90vh;overflow:auto}
+.help table{width:100%;border-collapse:collapse;font-size:14px}
+.help td{padding:7px 4px;border-bottom:1px solid #eef1f5;vertical-align:top}
+.help td:first-child{white-space:nowrap;width:150px}
+.note{font-size:12px;color:var(--muted);margin-top:10px;line-height:1.5}
+.toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:var(--navy);color:#fff;padding:10px 16px;border-radius:10px;font-size:14px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:60}
+.toast.show{opacity:1}
+@media (max-width:1100px){.grid{grid-template-columns:1fr 1fr}.grid .side{grid-column:1/-1}}
+</style>
+</head>
+<body>
+
+<!-- ======================= OPERATOR CONSOLE ======================= -->
+<div id="console">
+  <header>
+    <div class="brand">RECESS LEAGUE<small>Shot clock · operator console</small></div>
+    <div class="spacer"></div>
+    <div class="pill">Period <b id="periodLbl">1</b> <span id="activeLbl" style="color:var(--muted)">· shot clock on</span></div>
+    <div class="pill"><span class="dot" id="dispDot"></span><span id="dispLbl">No displays</span></div>
+    <button class="btn small hdr" data-action="display"><span class="t">Open display <kbd>D</kbd></span></button>
+    <button class="btn small hdr" data-action="help"><span class="t">Hotkeys <kbd>H</kbd></span></button>
+  </header>
+
+  <div class="grid">
+    <section class="card">
+      <h3>Live clock</h3>
+      <div class="preview"><div class="face" id="previewFace" data-preview="1"><span class="num"></span></div></div>
+      <div class="status"><span class="run" id="runLbl">STOPPED</span><span id="exactLbl" style="color:var(--muted);font-variant-numeric:tabular-nums">60.0 s</span></div>
+    </section>
+
+    <section class="card">
+      <h3>Game actions</h3>
+      <div class="btns">
+        <button class="btn big primary" data-action="toggle"><kbd>Space</kbd><span class="t" id="toggleT">Start</span><span class="s">Start / stop the shot clock</span></button>
+        <button class="btn" data-action="possession"><kbd>P</kbd><span class="t">Change of possession</span><span class="s">Reset to 60</span></button>
+        <button class="btn" data-action="shot"><kbd>S</kbd><span class="t">Shot on goal +10</span><span class="s">Saved, deflected, or off the woodwork (max 60)</span></button>
+        <button class="btn" data-action="outOfPlay"><kbd>O</kbd><span class="t">Out of play, same team</span><span class="s">Up to 30 (keeps time above 30) and starts</span></button>
+        <button class="btn" data-action="undo"><kbd>Z</kbd><span class="t">Undo</span><span class="s">Reverse the last action</span></button>
+      </div>
+      <div class="row4">
+        <button class="btn small" data-action="reset60"><kbd>6</kbd><span class="t">Reset 60</span></button>
+        <button class="btn small" data-action="reset30"><kbd>3</kbd><span class="t">Reset 30</span></button>
+        <button class="btn small" data-action="up"><kbd>↑</kbd><span class="t">+1 s</span></button>
+        <button class="btn small" data-action="down"><kbd>↓</kbd><span class="t">−1 s</span></button>
+        <button class="btn small" data-action="periodPrev"><kbd>[</kbd><span class="t">Period −</span></button>
+        <button class="btn small" data-action="periodNext"><kbd>]</kbd><span class="t">Period +</span></button>
+        <button class="btn small" data-action="horn"><kbd>B</kbd><span class="t">Test horn</span></button>
+        <button class="btn small" data-action="mute"><kbd>M</kbd><span class="t" id="muteT">Horn on</span></button>
+      </div>
+    </section>
+
+    <section class="card side">
+      <h3>Settings</h3>
+      <div class="set"><span>Shot clock runs through period</span><input type="number" id="setActive" min="1" max="20" value="5"></div>
+      <div class="set"><span>At 0, show</span>
+        <select id="setExpired">
+          <option value="black-0">Black, red “0”</option>
+          <option value="black-expired">Black, red “EXPIRED”</option>
+          <option value="darkred-0">Dark red, black “0”</option>
+        </select></div>
+      <div class="set"><span>Possession reset also starts clock</span><input type="checkbox" id="setPossStart"></div>
+      <h3 style="margin-top:18px">Action log</h3>
+      <ul class="log" id="log"></ul>
+    </section>
+  </div>
+</div>
+
+<div class="help" id="help">
+  <div class="card">
+    <h3>Hotkeys</h3>
+    <table>
+      <tr><td><kbd>Space</kbd></td><td>Start / stop</td></tr>
+      <tr><td><kbd>P</kbd></td><td>Change of possession: reset to 60 (keeps running if running)</td></tr>
+      <tr><td><kbd>S</kbd> or <kbd>+</kbd></td><td>Shot on goal: +10 s, capped at 60</td></tr>
+      <tr><td><kbd>O</kbd></td><td>Out of play, same team kept the ball: set to 30 (or keep the current time if above 30) and start</td></tr>
+      <tr><td><kbd>6</kbd> / <kbd>3</kbd></td><td>Hard reset to 60 / 30 (does not change start/stop)</td></tr>
+      <tr><td><kbd>Z</kbd>, <kbd>Backspace</kbd>, <kbd>Ctrl</kbd>+<kbd>Z</kbd></td><td>Undo the last action (up to 50)</td></tr>
+      <tr><td><kbd>↑</kbd> <kbd>↓</kbd></td><td>Adjust ±1 s · hold <kbd>Shift</kbd> for ±0.1 s</td></tr>
+      <tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>Previous / next period (resets to 60, stopped)</td></tr>
+      <tr><td><kbd>B</kbd> / <kbd>M</kbd></td><td>Test horn / mute horn</td></tr>
+      <tr><td><kbd>D</kbd></td><td>Open a display window (open several to test multiple boards)</td></tr>
+      <tr><td><kbd>H</kbd> or <kbd>?</kbd></td><td>Show / hide this list · <kbd>Esc</kbd> closes</td></tr>
+    </table>
+    <p class="note">On a display window: <kbd>F</kbd> or double-click goes full screen. Numpad keys work too, so a numpad or programmable keypad (e.g. Stream Deck) can be mapped to these keys.</p>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+'use strict';
+const params = new URLSearchParams(location.search);
+const MODE = params.get('view') === 'display' ? 'display' : 'console';
+const CHANNEL = 'recess-shotclock-v1';
+const MAX = 60;
+
+/* ---------------- shared helpers ---------------- */
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const EPS = 1e-6;
+// What the board shows: whole seconds from 60 to 10, tenths under 10.
+function fmt(t) {
+  if (t <= EPS) return '0';
+  const tenths = Math.ceil(t * 10 - EPS) / 10;
+  if (tenths < 10) return tenths.toFixed(1);
+  return String(Math.ceil(t - EPS));
+}
+// Color is based on the number shown, so the color and the digits never disagree.
+function zone(text) {
+  const v = parseFloat(text);
+  if (v <= 0) return 'expired';
+  if (v > 30) return 'green';   // 60-31
+  if (v > 10) return 'yellow';  // 30-11
+  return 'red';                 // 10-0.1
+}
+const meas = document.createElement('canvas').getContext('2d');
+const widthCache = {};
+function textW(s) {
+  if (widthCache[s]) return widthCache[s];
+  meas.font = '700 100px Tahoma, Verdana, "Segoe UI", sans-serif';
+  return (widthCache[s] = meas.measureText(s).width / 100);
+}
+function fitText(face) {
+  const num = face.firstElementChild, text = num.textContent || '88';
+  const w = face.clientWidth, h = face.clientHeight;
+  if (!w || !h) return;
+  const ref = /[A-Za-z]/.test(text) ? textW(text) : Math.max(textW('88'), textW('8.8'));
+  num.style.fontSize = Math.min(h * 0.95, (w * 0.88) / ref) + 'px';
+}
+function renderFace(face, t, opts) {
+  const num = face.firstElementChild;
+  let cls, text;
+  if (opts.waiting) { cls = 'waiting'; text = 'WAITING'; }
+  else if (!opts.active) { cls = 'off'; text = face.dataset.preview ? 'OFF' : ''; }
+  else if (t <= EPS) {
+    cls = 'expired';
+    text = opts.style === 'black-expired' ? 'EXPIRED' : '0';
+    if (opts.style === 'darkred-0') cls += ' darkred';
+    if (opts.pulse) cls += ' pulse';
+  } else { text = fmt(t); cls = zone(text); }
+  const full = 'face ' + cls;
+  if (face.className !== full) face.className = full;
+  if (num.textContent !== text) { num.textContent = text; fitText(face); }
+}
+const ro = new ResizeObserver(entries => entries.forEach(e => fitText(e.target)));
+
+let bc = null;
+try { bc = new BroadcastChannel(CHANNEL); } catch (e) { bc = null; }
+
+/* ======================================================= */
+/*                      DISPLAY MODE                       */
+/* ======================================================= */
+if (MODE === 'display') {
+  document.body.className = 'display';
+  document.title = 'Shot Clock Display' + (params.get('label') ? ' · ' + params.get('label') : '');
+  const id = Math.random().toString(36).slice(2);
+  const nClocks = clamp(parseInt(params.get('clocks') || '1', 10) || 1, 1, 6);
+  const cols = parseFloat(params.get('cols')), rows = parseFloat(params.get('rows'));
+  const cabw = parseFloat(params.get('cabw')) || 960, cabh = parseFloat(params.get('cabh')) || 960;
+
+  const stage = document.createElement('div'); stage.className = 'stage';
+  const wall = document.createElement('div'); wall.className = 'wall';
+  stage.appendChild(wall); document.body.appendChild(stage);
+  const faces = [];
+  for (let i = 0; i < nClocks; i++) {
+    const f = document.createElement('div'); f.className = 'face waiting';
+    f.innerHTML = '<span class="num"></span>';
+    wall.appendChild(f); faces.push(f); ro.observe(f);
+  }
+  if (cols > 0 && rows > 0) {               // letterbox to the wall's real shape
+    const aspect = (cols * cabw) / (rows * cabh);
+    const size = () => {
+      const W = innerWidth, H = innerHeight;
+      wall.style.width = Math.min(W, H * aspect) + 'px';
+      wall.style.height = Math.min(H, W / aspect) + 'px';
+    };
+    addEventListener('resize', size); size();
+  }
+  if (params.get('label')) {
+    const l = document.createElement('div'); l.className = 'corner-label';
+    l.textContent = params.get('label'); document.body.appendChild(l);
+  }
+  const sig = document.createElement('div'); sig.className = 'sig'; document.body.appendChild(sig);
+
+  let st = null, recvAt = 0, lastSid = null, lastSeq = -1, zeroSince = 0;
+  function accept(m) {
+    if (!m || m.type !== 'state') return;
+    if (m.sid === lastSid && m.seq <= lastSeq) return;   // drop stale/out-of-order
+    lastSid = m.sid; lastSeq = m.seq; st = m; recvAt = performance.now();
+  }
+  if (bc) bc.onmessage = e => accept(e.data);
+  addEventListener('message', e => accept(e.data));
+
+  // Relay (other computers): only when served over http by relay.js
+  if (location.protocol.startsWith('http')) {
+    fetch('/ping', { cache: 'no-store' }).then(r => r.ok && r.json()).then(j => {
+      if (!j || !j.ok) return;
+      const es = new EventSource('/events');
+      es.onmessage = e => { try { accept(JSON.parse(e.data)); } catch (_) {} };
+    }).catch(() => {});
+  }
+
+  const hello = () => {
+    const m = { type: 'hello', id };
+    if (bc) bc.postMessage(m);
+    try { if (window.opener) window.opener.postMessage(m, '*'); } catch (_) {}
+  };
+  hello(); setInterval(hello, 1000);
+
+  function frame() {
+    const now = performance.now();
+    if (!st) faces.forEach(f => renderFace(f, 0, { waiting: true }));
+    else {
+      const t = st.running ? Math.max(0, st.rem - (now - recvAt) / 1000) : st.rem;
+      if (t <= EPS) { if (!zeroSince) zeroSince = now; } else zeroSince = 0;
+      const opts = { active: st.active, style: st.expiredStyle, pulse: zeroSince && now - zeroSince < 3000 };
+      faces.forEach(f => renderFace(f, t, opts));
+      document.body.classList.toggle('lost', now - recvAt > 3000);
+    }
+  }
+  const loop = () => { frame(); requestAnimationFrame(loop); };
+  requestAnimationFrame(loop);
+  setInterval(frame, 100);   // keeps drawing even when the window is behind others
+
+  const fs = () => {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else document.documentElement.requestFullscreen().catch(() => {});
+  };
+  addEventListener('keydown', e => { if (e.key === 'f' || e.key === 'F') fs(); });
+  addEventListener('dblclick', fs);
+  let curTimer;
+  addEventListener('mousemove', () => {
+    document.body.classList.add('show-cursor'); clearTimeout(curTimer);
+    curTimer = setTimeout(() => document.body.classList.remove('show-cursor'), 2000);
+  });
+  return;
+}
+
+/* ======================================================= */
+/*                     OPERATOR CONSOLE                    */
+/* ======================================================= */
+document.body.className = 'console';
+const $ = id => document.getElementById(id);
+const SID = Math.random().toString(36).slice(2);
+
+const S = {
+  rem: MAX, at: performance.now(), running: false, period: 1,
+  activeThrough: 5, expiredStyle: 'black-0', horn: true, possStart: false,
+};
+try {
+  const saved = JSON.parse(localStorage.getItem('recess-shotclock-settings') || '{}');
+  ['activeThrough', 'expiredStyle', 'horn', 'possStart'].forEach(k => { if (k in saved) S[k] = saved[k]; });
+} catch (_) {}
+const saveSettings = () => { try {
+  localStorage.setItem('recess-shotclock-settings', JSON.stringify({
+    activeThrough: S.activeThrough, expiredStyle: S.expiredStyle, horn: S.horn, possStart: S.possStart }));
+} catch (_) {} };
+
+const cur = () => S.running ? Math.max(0, S.rem - (performance.now() - S.at) / 1000) : S.rem;
+const active = () => S.period <= S.activeThrough;
+function setTime(v) { S.rem = clamp(v, 0, MAX); S.at = performance.now(); }
+function start() { if (!active() || cur() <= EPS) return false; S.rem = cur(); S.at = performance.now(); S.running = true; return true; }
+function stop() { S.rem = cur(); S.at = performance.now(); S.running = false; }
+
+/* undo */
+const undoStack = [];
+const snap = () => undoStack.push({ rem: cur(), running: S.running, period: S.period }) > 50 && undoStack.shift();
+
+/* horn */
+let audio = null;
+function horn() {
+  if (!S.horn) return;
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === 'suspended') audio.resume();
+    const t0 = audio.currentTime, g = audio.createGain();
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(0.25, t0 + 0.02);
+    g.gain.setValueAtTime(0.25, t0 + 1.1);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + 1.25);
+    g.connect(audio.destination);
+    [220, 277, 330].forEach(f => {
+      const o = audio.createOscillator(); o.type = 'sawtooth'; o.frequency.value = f;
+      o.connect(g); o.start(t0); o.stop(t0 + 1.3);
+    });
+  } catch (_) {}
+}
+
+/* log + toast */
+function log(label) {
+  const li = document.createElement('li');
+  const d = new Date();
+  li.innerHTML = `<time>${d.toLocaleTimeString([], { hour12: false })}</time><span></span><span class="v"></span>`;
+  li.children[1].textContent = label;
+  li.children[2].textContent = active() ? fmt(cur()) : 'OFF';
+  $('log').prepend(li);
+  while ($('log').children.length > 60) $('log').lastChild.remove();
+}
+let toastT;
+function toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 1600); }
+
+/* actions */
+const A = {
+  toggle() {
+    if (!active()) return toast('Shot clock is off for this period');
+    if (S.running) { snap(); stop(); log('Stop'); }
+    else if (cur() <= EPS) toast('Clock is at 0. Reset it first (P, O, 6 or 3)');
+    else { snap(); start(); log('Start'); }
+  },
+  possession() {
+    if (!active()) return;
+    snap(); setTime(60); if (S.possStart) start(); log('Change of possession → 60');
+  },
+  shot() {
+    if (!active()) return;
+    snap(); setTime(cur() + 10); log('Shot on goal +10');
+  },
+  outOfPlay() {
+    if (!active()) return;
+    snap(); const c = cur(); setTime(c > 30 ? c : 30); start();
+    log(c > 30 ? 'Out of play, same team (kept time)' : 'Out of play, same team → 30');
+  },
+  reset60() { if (!active()) return; snap(); setTime(60); log('Reset 60'); },
+  reset30() { if (!active()) return; snap(); setTime(30); log('Reset 30'); },
+  up(e) { if (!active()) return; snap(); setTime(cur() + (e && e.shiftKey ? 0.1 : 1)); log(e && e.shiftKey ? 'Adjust +0.1' : 'Adjust +1'); },
+  down(e) { if (!active()) return; snap(); setTime(cur() - (e && e.shiftKey ? 0.1 : 1)); log(e && e.shiftKey ? 'Adjust −0.1' : 'Adjust −1'); },
+  undo() {
+    const s = undoStack.pop(); if (!s) return toast('Nothing to undo');
+    S.period = s.period; S.rem = s.rem; S.at = performance.now(); S.running = s.running && active();
+    log('Undo');
+  },
+  periodNext() { snap(); S.period = Math.min(20, S.period + 1); S.running = false; setTime(60); log('Period ' + S.period); },
+  periodPrev() { snap(); S.period = Math.max(1, S.period - 1); S.running = false; setTime(60); log('Period ' + S.period); },
+  horn() { const h = S.horn; S.horn = true; horn(); S.horn = h; },
+  mute() { S.horn = !S.horn; saveSettings(); toast(S.horn ? 'Horn on' : 'Horn muted'); },
+  display() { openDisplay(); },
+  help() { $('help').classList.toggle('open'); },
+};
+
+/* key map: e.key (lower-cased for letters) -> action */
+const KEYS = {
+  ' ': 'toggle', 'p': 'possession', 's': 'shot', '+': 'shot', '=': 'shot', 'o': 'outOfPlay',
+  '6': 'reset60', '3': 'reset30', 'z': 'undo', 'backspace': 'undo',
+  'arrowup': 'up', 'arrowdown': 'down', '[': 'periodPrev', ']': 'periodNext',
+  'b': 'horn', 'm': 'mute', 'd': 'display', 'h': 'help', '?': 'help',
+};
+const REPEATABLE = new Set(['up', 'down']);
+addEventListener('keydown', e => {
+  const tag = (e.target.tagName || '').toLowerCase();
+  if ((tag === 'input' || tag === 'select') && e.key !== 'Escape') return;
+  if (e.key === 'Escape') { $('help').classList.remove('open'); e.target.blur && e.target.blur(); return; }
+  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key.toLowerCase();
+  if ((e.ctrlKey || e.metaKey) && k !== 'z') return;   // leave browser shortcuts alone
+  const name = KEYS[k]; if (!name) return;
+  e.preventDefault();
+  if (e.repeat && !REPEATABLE.has(name)) return;
+  run(name, e);
+});
+document.querySelectorAll('[data-action]').forEach(b => b.addEventListener('click', e => { run(b.dataset.action, e); b.blur(); }));
+$('help').addEventListener('click', e => { if (e.target.id === 'help') A.help(); });
+
+function run(name, e) {
+  A[name](e);
+  const b = document.querySelector(`.btn[data-action="${name}"]`);
+  if (b) { b.classList.add('hit'); setTimeout(() => b.classList.remove('hit'), 120); }
+  broadcast(); paint();
+}
+
+/* settings UI */
+$('setActive').value = S.activeThrough;
+$('setExpired').value = S.expiredStyle;
+$('setPossStart').checked = S.possStart;
+$('setActive').addEventListener('change', e => { S.activeThrough = clamp(parseInt(e.target.value, 10) || 5, 1, 20); e.target.value = S.activeThrough; if (!active()) S.running = false; saveSettings(); broadcast(); });
+$('setExpired').addEventListener('change', e => { S.expiredStyle = e.target.value; saveSettings(); broadcast(); });
+$('setPossStart').addEventListener('change', e => { S.possStart = e.target.checked; saveSettings(); });
+
+/* ---------- sync to displays ---------- */
+const popups = [];
+const displays = new Map();   // id -> last seen
+let relay = false, relayCount = 0, seq = 0;
+function msg() {
+  return { type: 'state', sid: SID, seq: ++seq, rem: cur(), running: S.running, active: active(),
+           period: S.period, expiredStyle: S.expiredStyle, sentAt: Date.now() };
+}
+function broadcast() {
+  const m = msg();
+  if (bc) bc.postMessage(m);
+  for (let i = popups.length - 1; i >= 0; i--) {
+    try { if (popups[i].closed) popups.splice(i, 1); else popups[i].postMessage(m, '*'); } catch (_) {}
+  }
+  if (relay) fetch('/state', { method: 'POST', body: JSON.stringify(m), headers: { 'Content-Type': 'application/json' }, keepalive: true }).catch(() => {});
+}
+function onHello(d) { if (d && d.type === 'hello') { const isNew = !displays.has(d.id); displays.set(d.id, performance.now()); if (isNew) broadcast(); } }
+if (bc) bc.onmessage = e => onHello(e.data);
+addEventListener('message', e => onHello(e.data));
+
+let nDisp = 0;
+function openDisplay() {
+  nDisp++;
+  const url = location.pathname + '?view=display&label=' + encodeURIComponent('BOARD ' + nDisp);
+  const w = window.open(url, 'recess-display-' + nDisp, 'width=720,height=720');
+  if (w) popups.push(w); else toast('Pop-up blocked: allow pop-ups for this page');
+}
+
+if (location.protocol.startsWith('http')) {
+  const ping = () => fetch('/ping', { cache: 'no-store' }).then(r => r.ok && r.json())
+    .then(j => { relay = !!(j && j.ok); relayCount = relay ? j.displays : 0; }).catch(() => { relay = false; });
+  ping(); setInterval(ping, 2000);
+}
+
+/* ---------- main loop ---------- */
+const preview = $('previewFace'); ro.observe(preview);
+let lastBeat = 0, wasRunning = false;
+function paint() {
+  const t = cur();
+  renderFace(preview, t, { active: active(), style: S.expiredStyle, pulse: false });
+  $('runLbl').textContent = !active() ? 'OFF' : S.running ? 'RUNNING' : (t <= EPS ? 'EXPIRED' : 'STOPPED');
+  $('runLbl').className = 'run' + (S.running ? ' on' : '');
+  $('exactLbl').textContent = t.toFixed(1) + ' s';
+  $('toggleT').textContent = S.running ? 'Stop' : 'Start';
+  $('periodLbl').textContent = S.period;
+  $('activeLbl').textContent = active() ? '· shot clock on' : '· shot clock off';
+  $('muteT').textContent = S.horn ? 'Horn on' : 'Horn muted';
+  document.querySelectorAll('.btn[data-action]').forEach(b => {
+    const n = b.dataset.action;
+    if (['toggle', 'possession', 'shot', 'outOfPlay', 'reset60', 'reset30', 'up', 'down'].includes(n)) b.disabled = !active();
+  });
+}
+function tick() {
+  const now = performance.now();
+  if (S.running && cur() <= EPS) {          // expiry
+    S.rem = 0; S.at = now; S.running = false;
+    horn(); log('Shot clock expired'); broadcast();
+  }
+  if (now - lastBeat > 250) {               // heartbeat keeps displays in step
+    lastBeat = now; broadcast();
+    for (const [id, seen] of displays) if (now - seen > 2500) displays.delete(id);
+    const total = Math.max(displays.size, relayCount);  // a local display may be seen both ways
+    $('dispDot').className = 'dot' + (total ? ' on' : '');
+    $('dispLbl').textContent = total ? `${total} display${total > 1 ? 's' : ''} connected` + (relay ? ' · network' : '') : (relay ? 'Network relay on · no displays' : 'No displays');
+  }
+}
+// Timing logic runs on an interval (keeps going if this window loses focus); drawing runs per frame.
+setInterval(tick, 50);
+function loop() { paint(); requestAnimationFrame(loop); }
+log('Console ready');
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
